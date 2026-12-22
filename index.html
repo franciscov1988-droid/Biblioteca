@@ -950,6 +950,12 @@ const Telegram = (() => {
   return { config, isConfigured, upload, download, remove, test };
 })();
 
+/* Fecha de hoy (AAAA-MM-DD) en la hora del teléfono, no en UTC */
+function todayLocal() {
+  const d = new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+
 /* Ubicaciones de un libro (soporta varias). Compatible con libros antiguos de una sola. */
 function getFiles(book) {
   if (book.files && book.files.length) return book.files;
@@ -1404,7 +1410,7 @@ function BookRow({ book, onOpen }) {
 function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defaultStorage, aiEnabled, onSave, onClose, toast }) {
   const [b, setB] = useState(() => initial || {
     id: uid(), title: "", author: "", genre: "", year: "", pages: "",
-    readDate: new Date().toISOString().slice(0,10), rating: 0, review: "", synopsis: "",
+    readDate: todayLocal(), rating: 0, review: "", synopsis: "",
     cover: "", file: null, status: "read", dateAdded: Date.now(),
   });
   const [newFile, setNewFile] = useState(null);       // File pendiente de guardar
@@ -1528,13 +1534,18 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
   async function save() {
     if (!b.title.trim()) { toast("El título es obligatorio", "err"); return; }
     const sel = dests.slice();
-    if (!sel.length) { toast("Elige al menos un lugar donde guardar el libro", "err"); return; }
     const oldFiles = getFiles(b);
     const hasExistingLink = oldFiles.some(f => f.storage === "link");
     if (sel.includes("link") && !linkUrl.trim() && !hasExistingLink) {
       toast("Pega el enlace (TeraBox, Telegram…) o quítalo de los destinos", "err"); return;
     }
+    if (!sel.length && oldFiles.length && !removeFile) {
+      toast("Elige al menos un lugar donde guardar el libro, o quita el archivo con la ✕", "err"); return;
+    }
     setSaving(true);
+    // Copias nuevas ya subidas: si algo falla a medio camino se borran para no dejar basura
+    const uploaded = [];
+    let noFileNote = false;
     try {
       // ¿Hay que reconstruir las ubicaciones?
       const oldStores = oldFiles.map(f => f.storage).sort().join(",");
@@ -1544,13 +1555,14 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
       const rebuild = !!newFile || removeFile || !initial || oldStores !== newStores || linkChanged;
 
       let files = oldFiles;
+      let toRemove = [];   // ubicaciones viejas que se borran SOLO después de guardar todo lo nuevo
 
       if (removeFile) {
         // Quitar el archivo por completo
-        for (const f of oldFiles) await removeLocation(b.id, f);
+        toRemove = oldFiles.slice();
         files = [];
       } else if (rebuild) {
-        const needBlobStores = sel.filter(s => s !== "link");
+        let needBlobStores = sel.filter(s => s !== "link");
         // Consigue el blob si algún destino real lo necesita
         let blob = newFile || null;
         if (needBlobStores.length && !blob) {
@@ -1558,7 +1570,9 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
           if (src) { setProgress("Obteniendo el archivo…"); blob = await getBookBlob(b, src.storage); }
         }
         if (needBlobStores.length && !blob) {
-          throw new Error("Adjunta el archivo (EPUB o PDF) para poder guardarlo en esos destinos.");
+          // Libro sin archivo (por ejemplo, uno en papel o por conseguir): se guarda solo la ficha
+          needBlobStores = [];
+          noFileNote = true;
         }
         // Nombre/tipo/tamaño de referencia
         const name = (newFile && newFile.name) || (oldFiles[0] && oldFiles[0].fileName) || (b.title.trim() + ".epub");
@@ -1566,46 +1580,60 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
         const size = (newFile && newFile.size) || (blob && blob.size) || 0;
         const common = { fileName: name, fileType: type, fileSize: size };
 
-        // Elimina las ubicaciones anteriores (se vuelven a subir limpias)
-        for (const f of oldFiles) await removeLocation(b.id, f);
-
         const built = [];
-        for (const s of sel) {
+        // Primero la nube; el dispositivo al final, porque sobrescribe la copia local anterior
+        const order = sel.filter(s => s !== "local").concat(sel.includes("local") ? ["local"] : []);
+        for (const s of order) {
           if (s === "link") {
             const url = (linkUrl.trim() || oldLink);
             if (url) {
               const ft = /\.epub(\?|#|$)/i.test(url) ? "application/epub+zip" : (/\.pdf(\?|#|$)/i.test(url) ? "application/pdf" : "");
               built.push({ storage: "link", url, fileName: name, fileType: (type !== "application/octet-stream" ? type : ft), fileSize: 0 });
             }
-          } else if (s === "drive") {
+            continue;
+          }
+          if (!needBlobStores.includes(s)) continue;
+          if (s === "drive") {
             if (!driveEnabled) throw new Error("Conéctate a Google Drive o quítalo de los destinos.");
             setProgress("Subiendo a Google Drive…");
             const up = await Drive.upload(blob, name, type);
-            built.push({ storage: "drive", driveFileId: up.id, driveLink: up.webViewLink, ...common });
+            const loc = { storage: "drive", driveFileId: up.id, driveLink: up.webViewLink, ...common };
+            uploaded.push(loc); built.push(loc);
           } else if (s === "dropbox") {
             if (!dropboxEnabled) throw new Error("Conéctate a Dropbox o quítalo de los destinos.");
             setProgress("Subiendo a Dropbox…");
             const up = await Dropbox.upload(blob, name);
-            built.push({ storage: "dropbox", dropboxId: up.dropboxId, dropboxPath: up.dropboxPath, ...common });
+            const loc = { storage: "dropbox", dropboxId: up.dropboxId, dropboxPath: up.dropboxPath, ...common };
+            uploaded.push(loc); built.push(loc);
           } else if (s === "telegram") {
             if (!telegramEnabled) throw new Error("Configura Telegram en Ajustes o quítalo de los destinos.");
             setProgress("Subiendo a Telegram…");
             const up = await Telegram.upload(blob, name);
-            built.push({ storage: "telegram", fileId: up.fileId, messageId: up.messageId, chatId: up.chatId, ...common });
+            const loc = { storage: "telegram", fileId: up.fileId, messageId: up.messageId, chatId: up.chatId, ...common };
+            uploaded.push(loc); built.push(loc);
           } else {
             setProgress("Guardando en este dispositivo…");
             await DB.putFile(b.id, blob);
             built.push({ storage: "local", ...common });
           }
         }
-        files = built;
+        // Mismo orden que los destinos elegidos (el primero es el principal del libro)
+        files = built.sort((x, y) => sel.indexOf(x.storage) - sel.indexOf(y.storage));
+        // Las ubicaciones viejas se borran al final. La copia local no, si se volvió a guardar
+        // en el dispositivo (es la misma entrada y ya tiene el archivo nuevo).
+        const keptLocal = built.some(f => f.storage === "local");
+        toRemove = oldFiles.filter(f => f.storage !== "link" && !(f.storage === "local" && keptLocal));
       }
 
       const rec = { ...b, title: b.title.trim(), author: b.author.trim(), files, file: files[0] || null, dateModified: Date.now() };
       await DB.putBook(rec);
+      uploaded.length = 0;   // ya forman parte del libro guardado
+      for (const f of toRemove) await removeLocation(b.id, f);
       onSave(rec);
-      toast(initial ? "Libro actualizado" : "Libro agregado a tu biblioteca", "ok");
+      toast(initial ? "Libro actualizado" : (noFileNote ? "Libro agregado sin archivo; puedes adjuntarlo después" : "Libro agregado a tu biblioteca"), "ok");
     } catch (e) {
+      // Deshace las subidas nuevas que no llegaron a guardarse; las copias viejas siguen intactas
+      for (const f of uploaded) await removeLocation(b.id, f);
       toast(e.message || "Ocurrió un error al guardar", "err");
     } finally { setSaving(false); setProgress(""); }
   }
@@ -1698,10 +1726,12 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
                 {GENEROS.map(g => <option key={g} value={g}>{g}</option>)}
               </select>
             </div>
+            {(b.status || "read") === "read" && (
             <div>
               <label className="lbl">Fecha de lectura</label>
               <input type="date" className="inp" value={b.readDate} onChange={e => set("readDate", e.target.value)} />
             </div>
+            )}
             <div>
               <label className="lbl">Año de publicación</label>
               <input className="inp" value={b.year} onChange={e => set("year", e.target.value.replace(/\D/g,"").slice(0,4))} placeholder="2021" inputMode="numeric" />
@@ -1809,8 +1839,8 @@ function BookForm({ initial, driveEnabled, dropboxEnabled, telegramEnabled, defa
                 </div>
               )}
 
-              {!dests.some(s => s !== "link") && !dests.includes("link") && (
-                <p className="muted" style={{fontSize:12}}>Selecciona al menos un destino arriba.</p>
+              {!dests.length && (
+                <p className="muted" style={{fontSize:12}}>Sin destino: se guarda solo la ficha del libro (útil para libros en papel o por conseguir).</p>
               )}
               </>
               )}
@@ -1853,6 +1883,7 @@ function BookDetail({ book, onClose, onEdit, onDelete, onRead, onUpdate, onCopy,
     onUpdate({ ...book, progress: percent, currentPage: page != null ? page : book.currentPage, status,
       startedAt: book.startedAt || (percent > 0 ? Date.now() : undefined),
       finishedAt: percent >= 100 ? (book.finishedAt || Date.now()) : undefined,
+      readDate: (status === "read" && book.status && book.status !== "read") ? todayLocal() : book.readDate,
       readingLog: log, dateModified: Date.now() });
     toast("Progreso actualizado", "ok");
   }
@@ -1862,6 +1893,8 @@ function BookDetail({ book, onClose, onEdit, onDelete, onRead, onUpdate, onCopy,
       progress: s === "read" ? 100 : (s === "unread" ? 0 : (book.progress || 0)),
       finishedAt: s === "read" ? (book.finishedAt || Date.now()) : undefined,
       startedAt: (s === "reading" || s === "read") ? (book.startedAt || Date.now()) : book.startedAt,
+      // Al marcarlo como leído, la fecha de lectura pasa a ser hoy (antes quedaba la fecha en que lo agregaste)
+      readDate: (s === "read" && book.status && book.status !== "read") ? todayLocal() : book.readDate,
       dateModified: Date.now() });
     if (s === "read") setProgInput("100");
     if (s === "unread") setProgInput("0");
@@ -1898,7 +1931,7 @@ function BookDetail({ book, onClose, onEdit, onDelete, onRead, onUpdate, onCopy,
     ["Género", book.genre],
     ["Año", book.year],
     ["Páginas", book.pages],
-    ["Leído el", book.readDate ? new Date(book.readDate + "T00:00:00").toLocaleDateString("es", { day:"numeric", month:"long", year:"numeric" }) : ""],
+    ["Leído el", ((book.status || "read") === "read" && book.readDate) ? new Date(book.readDate + "T00:00:00").toLocaleDateString("es", { day:"numeric", month:"long", year:"numeric" }) : ""],
   ].filter(f => f[1]);
 
   return (
@@ -2296,7 +2329,7 @@ function EpubReader({ book, onClose, onSaveCfi, toast }) {
         const buf = await blob.arrayBuffer();
         const epub = window.ePub(buf);
         bookRef.current = epub;
-        const rend = epub.renderTo(viewerRef.current, { width: "100%", height: "100%", flow: "paginated", spread: "auto", allowScriptedContent: true });
+        const rend = epub.renderTo(viewerRef.current, { width: "100%", height: "100%", flow: "paginated", spread: "auto", allowScriptedContent: false });  // sin scripts del libro: no pueden leer tus claves guardadas
         rendRef.current = rend;
         registerReaderThemes(rend);
         rend.themes.select(themeRef.current);
@@ -2511,6 +2544,12 @@ function App() {
 
   // Carga inicial
   useEffect(() => {
+    // Pide al navegador que no borre la biblioteca de este dispositivo cuando le falte espacio
+    try {
+      if (navigator.storage && navigator.storage.persist) {
+        navigator.storage.persisted().then(ok => { if (!ok) navigator.storage.persist().catch(() => {}); }).catch(() => {});
+      }
+    } catch (e) {}
     (async () => {
       try {
         // Captura el token de Dropbox si venimos de su redirección (antes de cualquier otra cosa)
@@ -2832,11 +2871,21 @@ function App() {
       const data = JSON.parse(text);
       const list = Array.isArray(data) ? data : data.books;
       if (!Array.isArray(list)) throw new Error("Formato no reconocido");
-      let added = 0;
-      const existing = new Set(books.map(b => b.id));
+      let added = 0, skipped = 0;
+      const current = new Map(booksRef.current.map(b => [b.id, b]));
+      const tombIds = new Set(tombRef.current.map(t => t.id));
+      const revived = new Set();
       const toAdd = [];
+      const stamp = (x) => (x && (x.dateModified || x.dateAdded)) || 0;
       for (const raw of list) {
+        if (!raw || !raw.id) continue;
+        const cur = current.get(raw.id);
+        // Si en este dispositivo hay una versión más nueva del libro, se conserva la tuya
+        if (cur && stamp(cur) > stamp(raw)) { skipped++; continue; }
         const b = { ...raw };
+        // Un libro que habías borrado y ahora restauras: se marca como reciente para que
+        // la sincronización no lo vuelva a borrar
+        if (!cur && tombIds.has(b.id)) { b.dateModified = Date.now(); revived.add(b.id); }
         // Reconstruye la copia local embebida (formato nuevo _localData, o el antiguo file.data)
         const localData = b._localData || (b.file && b.file.data) || null;
         if (localData) {
@@ -2850,16 +2899,25 @@ function App() {
         delete b.dataURL;
         const rec = b;
         await DB.putBook(rec);
-        if (!existing.has(rec.id)) added++;
+        if (!current.has(rec.id)) added++;
         toAdd.push(rec);
+      }
+      if (revived.size) {
+        tombRef.current = tombRef.current.filter(t => !revived.has(t.id));
+        await DB.setSetting("tombstones", tombRef.current);
       }
       // Fusiona en el estado (reemplaza por id)
       setBooks(prev => {
         const map = new Map(prev.map(b => [b.id, b]));
         toAdd.forEach(r => map.set(r.id, r));
-        return Array.from(map.values());
+        const next = Array.from(map.values());
+        booksRef.current = next;
+        return next;
       });
-      toast(`Importados ${list.length} libros (${added} nuevos)`);
+      if (toAdd.length) scheduleSync();
+      const pl = (n, uno, varios) => n + " " + (n === 1 ? uno : varios);
+      toast(`Importados ${pl(toAdd.length, "libro", "libros")} (${pl(added, "nuevo", "nuevos")})` +
+        (skipped ? `; ${pl(skipped, "se dejó como estaba", "se dejaron como estaban")} porque aquí tienes una versión más reciente` : ""));
     } catch (e) { toast("No se pudo importar: " + (e.message || "archivo inválido"), "err"); }
     finally { setImporting(false); }
   }
