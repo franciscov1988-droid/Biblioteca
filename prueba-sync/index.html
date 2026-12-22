@@ -634,13 +634,26 @@ const Drive = (() => {
     return true;
   }
 
-  function requestToken(interactive) {
-    return new Promise((res, rej) => {
+  // Una sola petición de permiso a la vez: si ya hay una en curso, todos esperan esa misma
+  // (antes, dos peticiones juntas dejaban a la primera esperando para siempre).
+  let pendingP = null;
+  function requestToken(interactive, fresh) {
+    if (pendingP && !interactive && !fresh) return pendingP;
+    if (pending) { pending.reject(new Error("Se pidió el permiso de nuevo")); pending = null; }
+    const p = new Promise((res, rej) => {
       if (!tokenClient) return rej(new Error("Google Drive no está configurado. Agrega tu Client ID en Ajustes."));
-      pending = { resolve: res, reject: rej };
+      const timer = setTimeout(() => {
+        if (pending && pending.resolve === done) { pending = null; rej(new Error("Google no respondió. Toca la nube para sincronizar.")); }
+      }, interactive ? 180000 : 20000);
+      const done = (t) => { clearTimeout(timer); res(t); };
+      pending = { resolve: done, reject: (e) => { clearTimeout(timer); rej(e); } };
       try { tokenClient.requestAccessToken({ prompt: interactive ? "consent" : "" }); }
-      catch (e) { pending = null; rej(e); }
+      catch (e) { clearTimeout(timer); pending = null; rej(e); }
     });
+    pendingP = p;
+    const clear = () => { if (pendingP === p) pendingP = null; };
+    p.then(clear, clear);
+    return p;
   }
 
   // Devuelve un token válido. Si caducó o falta, lo refresca EN SILENCIO (sin popup)
@@ -862,6 +875,8 @@ const Drive = (() => {
     init, getToken, connect, authFetch, upload, download, remove, ensureFolder,
     loadLibrary, saveLibrary, libraryMeta, listCovers, uploadCover, downloadCover: download,
     ready, isConfigured: () => !!clientId, hasToken: () => tokenValid(), setToken,
+    waitingToken: () => !!pendingP,
+    retryToken: () => requestToken(false, true),   // con tu toque, pide el permiso de nuevo si el anterior quedó esperando
     stats: () => ({ ...stats }),
     clearToken: () => { accessToken = null; tokenExpiry = 0; folderId = null; libFileId = null; rememberToken(); },
   };
@@ -872,6 +887,14 @@ const Drive = (() => {
    - En Drive viaja un JSON liviano: sin las portadas, que van como archivos aparte.
    - Antes de subir se combina con lo que ya hay en Drive.
    ============================================================ */
+// Registro de tiempos de la última sincronización (lo muestra la copia de prueba)
+const SyncTrace = { last: null, cur: null,
+  start(kind) { this.cur = { kind, t0: performance.now(), t: performance.now(), steps: [] }; },
+  mark(label) { const c = this.cur; if (!c) return; const now = performance.now(); c.steps.push(label + " " + ((now - c.t) / 1000).toFixed(1) + " s"); c.t = now; },
+  end(ok) { const c = this.cur; if (!c) return; c.total = (performance.now() - c.t0) / 1000; c.ok = ok; c.at = Date.now(); this.cur = null;
+    if (!(ok && c.kind === "mirada" && c.steps.length <= 2)) this.last = c; },  // una mirada sin novedades no tapa la anterior
+};
+
 const SyncKit = (() => {
   // Corre fn sobre items con hasta n a la vez (para portadas: mucho más rápido que una por una)
   async function pool(items, n, fn) {
@@ -918,7 +941,7 @@ const SyncKit = (() => {
       fr.readAsDataURL(blob);
     });
   }
-  const stamp = (b) => (b && (b.dateModified || b.dateAdded)) || 0;
+  const stamp = (b) => { const v = (b && (b.dateModified || b.dateAdded)) || 0; return typeof v === "string" ? (Date.parse(v) || 0) : v; };
 
   // Combina local y Drive por libro: gana la versión editada más recientemente; la posición de
   // lectura se combina aparte (gana la página leída más reciente); y se aplican los borrados.
@@ -2687,6 +2710,9 @@ function TestBanner({ pendingSync }) {
       <b>COPIA DE PRUEBA.</b> No toca tu biblioteca real: usa otra base en este dispositivo y la carpeta «{DRIVE_FOLDER_NAME}» en Drive.
       {" "}Datos usados con Drive en esta sesión: subidos {kb(st.up)}, bajados {kb(st.down)} ({st.calls} consultas).
       {pendingSync ? " Hay cambios sin subir." : ""}
+      {SyncTrace.last && <div style={{marginTop:3, opacity:.95}}>
+        Última sincronización ({SyncTrace.last.kind}, {new Date(SyncTrace.last.at).toLocaleTimeString()}): <b>{SyncTrace.last.total.toFixed(1)} s</b>{SyncTrace.last.ok ? "" : " con error"} — {SyncTrace.last.steps.join(" · ")}
+      </div>}
     </div>
   );
 }
@@ -2805,6 +2831,8 @@ function App() {
     for (let i = 0; i < 25 && !Drive.ready(); i++) await new Promise(r => setTimeout(r, 200));
     if (!Drive.ready()) return;
     if (!Drive.isConfigured()) Drive.init(cid);
+    // Si el permiso guardado caducó, Google intenta renovarlo en silencio. Si no puede (sin un toque
+    // tuyo a veces no abre su ventana), la espera se corta sola y basta tocar la nube.
     try { await syncFromDrive({ silent: true }); } catch (e) { /* si no hay sesión activa, se conecta manualmente */ }
   }
 
@@ -2835,9 +2863,11 @@ function App() {
     const st = syncState.current;
     const seq = editSeq.current;
     const meta = await Drive.libraryMeta();
+    SyncTrace.mark("revisar Drive");
     let remote = null, fetched = false;
     if (meta && (opts.full || meta.id !== st.fileId || String(meta.version) !== String(st.version))) {
       remote = await Drive.loadLibrary();
+      SyncTrace.mark("bajar lista");
       fetched = true;
     }
     if (fetched) {
@@ -2849,6 +2879,7 @@ function App() {
         if (editSeq.current === s0) break;
       }
       await persistMerged(snap, m.books);
+      SyncTrace.mark("combinar");
       tombRef.current = m.tomb;
       await DB.setSetting("tombstones", m.tomb);
       applyMerged(snap, m.books, m.tomb);
@@ -2881,7 +2912,9 @@ function App() {
     });
 
     // Subida: solo si lo de aquí es distinto de lo que ya está en Drive
+    if (pend.length) SyncTrace.mark("bajar " + pend.length + " portadas");
     const sl = await SyncKit.slim(booksRef.current, tombRef.current);
+    SyncTrace.mark("preparar");
     let need;
     if (!meta) need = true;
     else if (fetched) need = !(remote && remote.version === 3) || sl.hash !== (await SyncKit.slim((remote && remote.books) || [], (remote && remote.deleted) || [])).hash;
@@ -2897,11 +2930,13 @@ function App() {
         covers[k] = await Drive.uploadCover(k, SyncKit.dataUrlToBlob(sl.covers.get(k)));
         if (++done % 6 === 0 || done === toUp.length) await saveSyncState({ covers });  // guarda el avance por si se corta
       });
+      if (toUp.length) SyncTrace.mark("subir " + toUp.length + " portadas");
       const res = await Drive.saveLibrary({ app: "BibliotecaLeidos", version: 3, updatedAt: new Date().toISOString(), books: sl.books, deleted: sl.deleted });
       fileId = res.id; version = res.version;
     }
 
     // Limpieza: portadas que ya nadie usa desde hace más de 30 días
+    if (need) SyncTrace.mark("subir lista");
     if (opts.full && listed) {
       const used = new Set([...sl.covers.keys(), ...sl.books.map(b => b.coverKey).filter(Boolean)]);
       const old = Date.now() - 30 * 86400000;
@@ -2928,18 +2963,25 @@ function App() {
     if (opts.background && !Drive.hasToken()) return Promise.resolve(false);
     if (syncRun.current) {
       syncAgain.current = true;
+      // Si la sincronización en curso sigue esperando el permiso de Google y tocaste la nube,
+      // se vuelve a pedir con tu toque (así Google sí puede abrir su ventana).
+      if (!opts.silent && Drive.waitingToken()) Drive.retryToken().catch(() => {});
       return syncRun.current;
     }
     const tokenP = Drive.getToken();   // primero, para que la ventana de Google abra con tu toque
     const run = (async () => {
       if (!opts.peek) setSyncing(true);   // una mirada rápida a Drive no muestra el indicador
       try {
+        SyncTrace.start(opts.peek ? "mirada" : opts.full ? "completa" : "cambios");
         await tokenP;
+        SyncTrace.mark("permiso de Google");
         setDriveConnected(true);
         await syncCore(opts);
+        SyncTrace.end(true);
         if (!opts.silent) toast("Biblioteca sincronizada con Drive", "ok");
         return true;
       } catch (e) {
+        SyncTrace.mark("error: " + ((e && e.message) || "desconocido").slice(0, 60)); SyncTrace.end(false);
         if (!opts.silent) toast(e.message || "No se pudo sincronizar", "err");
         return false;
       } finally {
@@ -3217,7 +3259,7 @@ function App() {
       const tombIds = new Set(tombRef.current.map(t => t.id));
       const revived = new Set();
       const toAdd = [];
-      const stamp = (x) => (x && (x.dateModified || x.dateAdded)) || 0;
+      const stamp = (x) => { const v = (x && (x.dateModified || x.dateAdded)) || 0; return typeof v === "string" ? (Date.parse(v) || 0) : v; };
       for (const raw of list) {
         if (!raw || !raw.id) continue;
         const cur = current.get(raw.id);
@@ -3336,7 +3378,7 @@ function App() {
         <div className="topbar-spacer" />
         <button className="icon-btn" onClick={() => setShowStats(true)} aria-label="Estadísticas de lectura" title="Estadísticas de lectura"><Ic.chart /></button>
         {autoSync && (
-          <button className="icon-btn" onClick={() => syncFromDrive({ silent: false, full: true })}
+          <button className="icon-btn" onClick={() => syncFromDrive({ silent: false })}
             aria-label={pendingSync ? "Sincronizar: hay cambios sin subir" : "Sincronizar"}
             title={pendingSync ? "Hay cambios sin subir a Drive: toca para sincronizar" : "Sincronizar ahora"} disabled={syncing}>
             {syncing ? <Ic.loader /> : <Ic.cloud />}
@@ -3512,7 +3554,7 @@ function App() {
           exporting={exporting} importing={importing}
           autoSync={autoSync} setAutoSync={setAutoSync}
           syncing={syncing} lastSync={lastSync} pendingSync={pendingSync}
-          syncNow={() => syncFromDrive({ silent: false, full: true })}
+          syncNow={() => syncFromDrive({ silent: false })}
           onClose={() => setShowSettings(false)}
         />
       )}
