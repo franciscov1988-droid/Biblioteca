@@ -873,6 +873,13 @@ const Drive = (() => {
    - Antes de subir se combina con lo que ya hay en Drive.
    ============================================================ */
 const SyncKit = (() => {
+  // Corre fn sobre items con hasta n a la vez (para portadas: mucho más rápido que una por una)
+  async function pool(items, n, fn) {
+    let i = 0, err = null;
+    const worker = async () => { while (i < items.length && !err) { const it = items[i++]; try { await fn(it); } catch (e) { err = e; } } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+    if (err) throw err;
+  }
   // JSON con las claves ordenadas: el mismo contenido siempre da el mismo texto
   function stable(v) {
     if (v === null || v === undefined || typeof v !== "object") return JSON.stringify(v === undefined ? null : v);
@@ -975,7 +982,7 @@ const SyncKit = (() => {
     return { books: list, deleted, hash, covers };
   }
 
-  return { stable, sha, coverKey, isDataCover, dataUrlToBlob, blobToDataUrl, merge, slim };
+  return { stable, sha, coverKey, isDataCover, dataUrlToBlob, blobToDataUrl, merge, slim, pool };
 })();
 
 /* ============================================================
@@ -2859,19 +2866,19 @@ function App() {
     };
     const pend = booksRef.current.filter(b => !b.cover && b.coverKey);
     if (opts.full || pend.some(b => !covers[b.coverKey])) await listAll();
-    for (const b of pend) {
+    await SyncKit.pool(pend, 8, async (b) => {
       const fid = covers[b.coverKey];
-      if (!fid) continue;
+      if (!fid) return;
       try {
         const blob = await Drive.downloadCover(fid);
         const url = await SyncKit.blobToDataUrl(blob);
         const cur = booksRef.current.find(x => x.id === b.id);
-        if (!cur || cur.cover || cur.coverKey !== b.coverKey) continue;
+        if (!cur || cur.cover || cur.coverKey !== b.coverKey) return;
         const rec = { ...cur, cover: url }; delete rec.coverKey;
         await DB.putBook(rec);
         updateBooks(prev => prev.map(x => x.id === rec.id ? rec : x));
       } catch (e) { /* se reintenta en la próxima sincronización */ }
-    }
+    });
 
     // Subida: solo si lo de aquí es distinto de lo que ya está en Drive
     const sl = await SyncKit.slim(booksRef.current, tombRef.current);
@@ -2884,11 +2891,12 @@ function App() {
     if (need) {
       const missing = Array.from(sl.covers.keys()).filter(k => !covers[k]);
       if (missing.length && !listed) { await listAll(); }
-      for (const k of Array.from(sl.covers.keys())) {
-        if (covers[k]) continue;
+      const toUp = Array.from(sl.covers.keys()).filter(k => !covers[k]);
+      let done = 0;
+      await SyncKit.pool(toUp, 8, async (k) => {
         covers[k] = await Drive.uploadCover(k, SyncKit.dataUrlToBlob(sl.covers.get(k)));
-        await saveSyncState({ covers });          // guarda el avance por si se corta
-      }
+        if (++done % 6 === 0 || done === toUp.length) await saveSyncState({ covers });  // guarda el avance por si se corta
+      });
       const res = await Drive.saveLibrary({ app: "BibliotecaLeidos", version: 3, updatedAt: new Date().toISOString(), books: sl.books, deleted: sl.deleted });
       fileId = res.id; version = res.version;
     }
@@ -2924,7 +2932,7 @@ function App() {
     }
     const tokenP = Drive.getToken();   // primero, para que la ventana de Google abra con tu toque
     const run = (async () => {
-      setSyncing(true);
+      if (!opts.peek) setSyncing(true);   // una mirada rápida a Drive no muestra el indicador
       try {
         await tokenP;
         setDriveConnected(true);
@@ -2946,7 +2954,7 @@ function App() {
   }
 
   // Marca que hubo un cambio y programa la subida. No sube en cada página que pasas:
-  // los cambios se juntan (5 s tras editar un libro; hasta 2 min mientras lees) y se suben
+  // los cambios se juntan (2 s tras editar un libro; hasta 2 min mientras lees) y se suben
   // de inmediato al cerrar el lector o salir de la app.
   function scheduleSync(kind, already) {
     if (!already) {
@@ -2954,7 +2962,7 @@ function App() {
       if (!syncState.current.dirty) saveSyncState({ dirty: true });
     }
     if (!autoSyncRef.current) return;
-    const wait = kind === "reading" ? 120000 : 5000;
+    const wait = kind === "reading" ? 120000 : 2000;
     const due = Date.now() + wait;
     if (syncTimer.current && syncDue.current <= due) return;   // ya hay una subida antes
     if (syncTimer.current) clearTimeout(syncTimer.current);
@@ -2974,13 +2982,28 @@ function App() {
   }
   const flushRef = useRef(null);
   flushRef.current = flushSync;
+  // Mirada rápida: solo con sincronización automática, permiso vigente y sin otra sincronización en curso
+  const lastPeek = useRef(0);
+  const peekRef = useRef(null);
+  peekRef.current = () => {
+    if (!autoSyncRef.current || syncRun.current || syncTimer.current) return;
+    if (Date.now() - lastPeek.current < 20000) return;
+    lastPeek.current = Date.now();
+    syncFromDrive({ silent: true, background: true, peek: true });
+  };
   useEffect(() => {
-    const onHide = () => { if (document.visibilityState === "hidden") flushRef.current(); };
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushRef.current();
+      else peekRef.current();                 // al volver a la app, mira si otro equipo cambió algo
+    };
     const onAny = () => flushRef.current();
     document.addEventListener("visibilitychange", onHide);
     window.addEventListener("pagehide", onAny);
     window.addEventListener("online", onAny);
+    // Con la app abierta, cada minuto una consulta pequeña a Drive trae lo que cambiaste en otro equipo
+    const tick = setInterval(() => { if (document.visibilityState === "visible") peekRef.current(); }, 60000);
     return () => {
+      clearInterval(tick);
       document.removeEventListener("visibilitychange", onHide);
       window.removeEventListener("pagehide", onAny);
       window.removeEventListener("online", onAny);
