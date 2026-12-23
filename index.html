@@ -112,6 +112,8 @@
     transition:.16s;
   }
   .icon-btn:hover{color:var(--ink);border-color:var(--line-strong);background:var(--surface-2);}
+  .icon-btn{position:relative;}
+  .sync-dot{position:absolute;top:6px;right:6px;width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 2px var(--surface);}
 
   .btn{
     display:inline-flex;align-items:center;gap:8px;justify-content:center;
@@ -504,7 +506,9 @@ const { useState, useEffect, useRef, useCallback, useMemo } = React;
    ============================================================ */
 const DRIVE_CLIENT_ID = "182478435193-uhsk9a2mofsmp0btoqiq6th85hmogus9.apps.googleusercontent.com"; // tu Client ID
 const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
-const DRIVE_FOLDER_NAME = "Mi Biblioteca — Libros leídos";
+// La copia de prueba pone esto en true: usa otra base local y otra carpeta de Drive
+const TEST_BUILD = false;
+const DRIVE_FOLDER_NAME = TEST_BUILD ? "Mi Biblioteca — PRUEBA sincronización" : "Mi Biblioteca — Libros leídos";
 
 /* ============================================================
    ICONOS (SVG en línea, sin dependencias)
@@ -548,7 +552,7 @@ const Ic = {
    Stores: books (metadatos+portada), files (blobs), settings
    ============================================================ */
 const DB = (() => {
-  const NAME = "BibliotecaLeidosDB", VER = 1;
+  const NAME = TEST_BUILD ? "BibliotecaLeidosDB_PRUEBA" : "BibliotecaLeidosDB", VER = 1;
   let _p = null;
   function open() {
     if (_p) return _p;
@@ -596,6 +600,14 @@ const Drive = (() => {
   let tokenClient = null, accessToken = null, tokenExpiry = 0, folderId = null, clientId = "";
 
   let pending = null;
+  const stats = { up: 0, down: 0, calls: 0 };   // datos usados en esta sesión (bytes)
+
+  // El permiso de Google dura ~1 hora. Se guarda en este dispositivo para que, si cierras y
+  // vuelves a abrir la app dentro de esa hora, la sincronización funcione sin ventana de Google.
+  function rememberToken() {
+    try { DB.setSetting("driveToken", accessToken ? { value: accessToken, exp: tokenExpiry } : null); } catch (e) {}
+  }
+  function setToken(t, exp) { accessToken = t || null; tokenExpiry = exp || 0; }
 
   function ready() { return typeof google !== "undefined" && google.accounts && google.accounts.oauth2; }
   function tokenValid() { return !!accessToken && Date.now() < tokenExpiry - 60000; }
@@ -620,6 +632,7 @@ const Drive = (() => {
         if (resp && resp.access_token) {
           accessToken = resp.access_token;
           tokenExpiry = Date.now() + ((resp.expires_in ? resp.expires_in : 3600) * 1000);
+          rememberToken();
           if (pending) { pending.resolve(accessToken); pending = null; }
         } else if (pending) {
           pending.reject(new Error(mapErr(resp))); pending = null;
@@ -632,13 +645,26 @@ const Drive = (() => {
     return true;
   }
 
-  function requestToken(interactive) {
-    return new Promise((res, rej) => {
+  // Una sola petición de permiso a la vez: si ya hay una en curso, todos esperan esa misma
+  // (antes, dos peticiones juntas dejaban a la primera esperando para siempre).
+  let pendingP = null;
+  function requestToken(interactive, fresh) {
+    if (pendingP && !interactive && !fresh) return pendingP;
+    if (pending) { pending.reject(new Error("Se pidió el permiso de nuevo")); pending = null; }
+    const p = new Promise((res, rej) => {
       if (!tokenClient) return rej(new Error("Google Drive no está configurado. Agrega tu Client ID en Ajustes."));
-      pending = { resolve: res, reject: rej };
+      const timer = setTimeout(() => {
+        if (pending && pending.resolve === done) { pending = null; rej(new Error("Google no respondió. Toca la nube para sincronizar.")); }
+      }, interactive ? 180000 : 20000);
+      const done = (t) => { clearTimeout(timer); res(t); };
+      pending = { resolve: done, reject: (e) => { clearTimeout(timer); rej(e); } };
       try { tokenClient.requestAccessToken({ prompt: interactive ? "consent" : "" }); }
-      catch (e) { pending = null; rej(e); }
+      catch (e) { clearTimeout(timer); pending = null; rej(e); }
     });
+    pendingP = p;
+    const clear = () => { if (pendingP === p) pendingP = null; };
+    p.then(clear, clear);
+    return p;
   }
 
   // Devuelve un token válido. Si caducó o falta, lo refresca EN SILENCIO (sin popup)
@@ -659,7 +685,13 @@ const Drive = (() => {
     opts = opts || {};
     let token = await getToken();
     const headers = Object.assign({}, opts.headers || {}, { Authorization: "Bearer " + token });
+    const b = opts.body;
+    stats.calls++;
+    stats.up += (b && (b.size || b.length)) || 0;
     let r = await fetch(url, Object.assign({}, opts, { headers }));
+    const len = +((r.headers && r.headers.get && r.headers.get("content-length")) || 0);
+    if (len) stats.down += len;
+    else if (TEST_BUILD && r.clone) { try { r.clone().blob().then(x => { stats.down += x.size; }).catch(() => {}); } catch (e) {} }
     if (r.status === 401 && !_retried) {
       accessToken = null; tokenExpiry = 0;
       await getToken();
@@ -756,6 +788,59 @@ const Drive = (() => {
     return libFileId;
   }
 
+  // Datos mínimos del archivo de la biblioteca (unos cientos de bytes): sirven para saber si
+  // otro dispositivo lo cambió sin tener que bajarlo entero.
+  async function libraryMeta() {
+    if (libFileId) {
+      const r = await authFetch(`https://www.googleapis.com/drive/v3/files/${libFileId}?fields=id,version,modifiedTime,trashed`, {});
+      if (r.ok) { const d = await r.json(); if (!d.trashed) return d; }
+      else if (r.status !== 404) throw new Error(await apiErr(r));
+      libFileId = null;
+    }
+    const parent = await ensureFolder();
+    const q = encodeURIComponent(`name='${DATA_NAME}' and '${parent}' in parents and trashed=false`);
+    const r = await authFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,version,modifiedTime)&orderBy=modifiedTime desc`, {});
+    if (!r.ok) throw new Error(await apiErr(r));
+    const d = await r.json();
+    const f = (d.files && d.files[0]) || null;
+    libFileId = f ? f.id : null;
+    return f;
+  }
+
+  // Portadas: un archivo pequeño por portada, nombrado por su huella. Si la portada no cambia,
+  // no se vuelve a subir ni a bajar.
+  const COVER_PREFIX = "__portada_";
+  async function listCovers() {
+    const parent = await ensureFolder();
+    const q = encodeURIComponent(`'${parent}' in parents and name contains '${COVER_PREFIX}' and trashed=false`);
+    const out = {};
+    let pageToken = "";
+    for (let i = 0; i < 50; i++) {
+      const r = await authFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=1000&fields=nextPageToken,files(id,name,createdTime)` + (pageToken ? "&pageToken=" + encodeURIComponent(pageToken) : ""), {});
+      if (!r.ok) throw new Error(await apiErr(r));
+      const d = await r.json();
+      for (const f of (d.files || [])) {
+        const m = /^__portada_([0-9a-f]+)/.exec(f.name || "");
+        if (m && !out[m[1]]) out[m[1]] = { id: f.id, createdTime: f.createdTime };
+      }
+      if (!d.nextPageToken) break;
+      pageToken = d.nextPageToken;
+    }
+    return out;
+  }
+  async function uploadCover(key, blob) {
+    const parent = await ensureFolder();
+    const ext = /png/.test(blob.type) ? "png" : /webp/.test(blob.type) ? "webp" : "jpg";
+    const meta = { name: COVER_PREFIX + key + "." + ext, parents: [parent], mimeType: blob.type || "image/jpeg" };
+    const boundary = "-------cov" + Date.now();
+    const head = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: ${blob.type || "image/jpeg"}\r\n\r\n`;
+    const tail = `\r\n--${boundary}--`;
+    const body = new Blob([head, blob, tail], { type: "multipart/related; boundary=" + boundary });
+    const r = await authFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", { method: "POST", body });
+    if (!r.ok) throw new Error(await apiErr(r));
+    return (await r.json()).id;
+  }
+
   async function loadLibrary() {
     const id = await findLibraryFile();
     if (!id) return null;
@@ -774,11 +859,13 @@ const Drive = (() => {
     const id = await findLibraryFile();
     if (id) {
       // Actualiza el contenido del archivo existente
-      const r = await authFetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`, {
+      const r = await authFetch(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media&fields=id,version`, {
         method: "PATCH", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: json,
       });
+      if (r.status === 404) { libFileId = null; return saveLibrary(payload); }
       if (!r.ok) throw new Error(await apiErr(r));
-      return id;
+      const d = await r.json();
+      return { id: d.id || id, version: d.version };
     }
     // Crea el archivo la primera vez
     const meta = { name: DATA_NAME, parents: [parent] };
@@ -786,21 +873,150 @@ const Drive = (() => {
     const head = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n`;
     const tail = `\r\n--${boundary}--`;
     const body = new Blob([head, json, tail], { type: "multipart/related; boundary=" + boundary });
-    const r = await authFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id", {
+    const r = await authFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,version", {
       method: "POST", headers: { Authorization: "Bearer " + token }, body,
     });
     if (!r.ok) throw new Error(await apiErr(r));
     const d = await r.json();
     libFileId = d.id;
-    return libFileId;
+    return { id: d.id, version: d.version };
   }
 
   return {
     init, getToken, connect, authFetch, upload, download, remove, ensureFolder,
-    loadLibrary, saveLibrary,
-    ready, isConfigured: () => !!clientId, hasToken: () => tokenValid(),
-    clearToken: () => { accessToken = null; tokenExpiry = 0; folderId = null; libFileId = null; },
+    loadLibrary, saveLibrary, libraryMeta, listCovers, uploadCover, downloadCover: download,
+    ready, isConfigured: () => !!clientId, hasToken: () => tokenValid(), setToken,
+    waitingToken: () => !!pendingP,
+    retryToken: () => requestToken(false, true),   // con tu toque, pide el permiso de nuevo si el anterior quedó esperando
+    stats: () => ({ ...stats }),
+    clearToken: () => { accessToken = null; tokenExpiry = 0; folderId = null; libFileId = null; rememberToken(); },
   };
+})();
+
+/* ============================================================
+   SINCRONIZACIÓN — piezas sin estado (combinar, preparar lo que va a Drive)
+   - En Drive viaja un JSON liviano: sin las portadas, que van como archivos aparte.
+   - Antes de subir se combina con lo que ya hay en Drive.
+   ============================================================ */
+// Registro de tiempos de la última sincronización (lo muestra la copia de prueba)
+const SyncTrace = { last: null, cur: null,
+  start(kind) { this.cur = { kind, t0: performance.now(), t: performance.now(), steps: [] }; },
+  mark(label) { const c = this.cur; if (!c) return; const now = performance.now(); c.steps.push(label + " " + ((now - c.t) / 1000).toFixed(1) + " s"); c.t = now; },
+  end(ok) { const c = this.cur; if (!c) return; c.total = (performance.now() - c.t0) / 1000; c.ok = ok; c.at = Date.now(); this.cur = null;
+    if (!(ok && c.kind === "mirada" && c.steps.length <= 2)) this.last = c; },  // una mirada sin novedades no tapa la anterior
+};
+
+const SyncKit = (() => {
+  // Corre fn sobre items con hasta n a la vez (para portadas: mucho más rápido que una por una)
+  async function pool(items, n, fn) {
+    let i = 0, err = null;
+    const worker = async () => { while (i < items.length && !err) { const it = items[i++]; try { await fn(it); } catch (e) { err = e; } } };
+    await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
+    if (err) throw err;
+  }
+  // JSON con las claves ordenadas: el mismo contenido siempre da el mismo texto
+  function stable(v) {
+    if (v === null || v === undefined || typeof v !== "object") return JSON.stringify(v === undefined ? null : v);
+    if (Array.isArray(v)) return "[" + v.map(stable).join(",") + "]";
+    return "{" + Object.keys(v).filter(k => v[k] !== undefined).sort()
+      .map(k => JSON.stringify(k) + ":" + stable(v[k])).join(",") + "}";
+  }
+  async function sha(str) {
+    const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
+  }
+  const isDataCover = (c) => typeof c === "string" && c.startsWith("data:") && c.indexOf(";base64,") > 0;
+  const keyCache = new Map();
+  async function coverKey(cover) {
+    let k = keyCache.get(cover);
+    if (!k) {
+      if (keyCache.size > 3000) keyCache.clear();
+      k = (await sha(cover)).slice(0, 24);
+      keyCache.set(cover, k);
+    }
+    return k;
+  }
+  function dataUrlToBlob(u) {
+    const i = u.indexOf(",");
+    const mime = u.slice(5, i).split(";")[0] || "image/jpeg";
+    const bin = atob(u.slice(i + 1));
+    const arr = new Uint8Array(bin.length);
+    for (let j = 0; j < bin.length; j++) arr[j] = bin.charCodeAt(j);
+    return new Blob([arr], { type: mime });
+  }
+  function blobToDataUrl(blob) {
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result);
+      fr.onerror = () => rej(fr.error);
+      fr.readAsDataURL(blob);
+    });
+  }
+  const stamp = (b) => { const v = (b && (b.dateModified || b.dateAdded)) || 0; return typeof v === "string" ? (Date.parse(v) || 0) : v; };
+
+  // Combina local y Drive por libro: gana la versión editada más recientemente; la posición de
+  // lectura se combina aparte (gana la página leída más reciente); y se aplican los borrados.
+  // Si el ganador llega sin portada pero esta copia tiene esa misma portada, se conserva la de aquí.
+  async function merge(localBooks, localTomb, remote) {
+    const remoteBooks = (remote && remote.books) || [];
+    const remoteTomb = (remote && remote.deleted) || [];
+    const tombMap = new Map();
+    [...(localTomb || []), ...remoteTomb].forEach(t => {
+      if (!t || !t.id) return;
+      const p = tombMap.get(t.id);
+      if (!p || (t.at || 0) > (p.at || 0)) tombMap.set(t.id, t);
+    });
+    const localMap = new Map();
+    (localBooks || []).forEach(b => { if (b && b.id) localMap.set(b.id, b); });
+    const remoteMap = new Map();
+    remoteBooks.forEach(b => { if (b && b.id) remoteMap.set(b.id, b); });
+    const ids = new Set([...localMap.keys(), ...remoteMap.keys()]);
+    const out = [];
+    for (const id of ids) {
+      const l = localMap.get(id), r = remoteMap.get(id);
+      let w = (!l || (r && stamp(r) >= stamp(l))) ? r : l;
+      const o = w === l ? r : l;
+      if (o && (o.readerCfiAt || 0) > (w.readerCfiAt || 0)) w = { ...w, readerCfi: o.readerCfi, readerCfiAt: o.readerCfiAt };
+      if (!w.cover && w.coverKey && l && isDataCover(l.cover) && await coverKey(l.cover) === w.coverKey) {
+        w = { ...w, cover: l.cover }; delete w.coverKey;
+      } else if (w.cover && w.coverKey) {
+        w = { ...w }; delete w.coverKey;
+      }
+      const t = tombMap.get(id);
+      if (t) {
+        if ((t.at || 0) >= stamp(w)) continue;   // el borrado es más nuevo → se elimina
+        tombMap.delete(id);                       // el libro se re-editó después → revive
+      }
+      out.push(w);
+    }
+    return { books: out, tomb: Array.from(tombMap.values()) };
+  }
+
+  // Lo que va a Drive: cada portada se cambia por su huella (coverKey).
+  // covers: huella → portada, para subir las que Drive aún no tenga.
+  async function slim(books, tomb) {
+    const list = [], covers = new Map();
+    for (const b of (books || [])) {
+      if (!b || !b.id) continue;
+      const s = { ...b };
+      if (isDataCover(b.cover)) {
+        const k = await coverKey(b.cover);
+        s.coverKey = k; delete s.cover; covers.set(k, b.cover);
+      } else if (b.cover) {
+        delete s.coverKey;          // enlace corto: viaja tal cual
+      } else {
+        delete s.cover;
+        if (!b.coverKey) delete s.coverKey;   // si tiene huella, la portada aún no se bajó aquí
+      }
+      list.push(s);
+    }
+    list.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const deleted = (tomb || []).filter(t => t && t.id).slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const hash = await sha(stable({ books: list, deleted }));
+    return { books: list, deleted, hash, covers };
+  }
+
+  return { stable, sha, coverKey, isDataCover, dataUrlToBlob, blobToDataUrl, merge, slim, pool };
 })();
 
 /* ============================================================
@@ -2089,7 +2305,7 @@ function Settings({ clientId, setClientId, driveConnected, connectDrive, disconn
                     defaultStorage, setDefaultStorage,
                     aiKey, setAiKey,
                     onExport, onImport, onClose, exporting, importing,
-                    autoSync, setAutoSync, syncing, lastSync, syncNow }) {
+                    autoSync, setAutoSync, syncing, lastSync, syncNow, pendingSync }) {
   const [cid, setCid] = useState(clientId);
   const [dbx, setDbx] = useState(dropboxKey);
   const [aik, setAik] = useState(aiKey);
@@ -2216,7 +2432,7 @@ function Settings({ clientId, setClientId, driveConnected, connectDrive, disconn
             <div className="row-toggle">
               <div className="rt-txt">
                 <b>Sincronizar automáticamente</b>
-                <span>{autoSync ? (lastTxt ? "Última sincronización: " + lastTxt : "Activada") : "Desactivada"}</span>
+                <span>{autoSync ? ((pendingSync ? "Hay cambios sin subir. " : "") + (lastTxt ? "Última sincronización: " + lastTxt : "Activada")) : "Desactivada"}</span>
               </div>
               <label className="switch">
                 <input type="checkbox" checked={autoSync} onChange={e => setAutoSync(e.target.checked)} disabled={!clientId} />
@@ -2495,6 +2711,23 @@ function ReadingStats({ books, onClose }) {
 /* ============================================================
    APP principal
    ============================================================ */
+// Solo en la copia de prueba: aviso fijo y cuántos datos ha usado la sincronización
+function TestBanner({ pendingSync }) {
+  const [st, setSt] = useState(Drive.stats());
+  useEffect(() => { const t = setInterval(() => setSt(Drive.stats()), 1500); return () => clearInterval(t); }, []);
+  const kb = (n) => n < 1024 * 1024 ? Math.round(n / 1024) + " KB" : (n / 1048576).toFixed(1) + " MB";
+  return (
+    <div style={{background:"#7a2e1f", color:"#fff", fontSize:12.5, padding:"7px 12px", lineHeight:1.4, textAlign:"center"}}>
+      <b>COPIA DE PRUEBA.</b> No toca tu biblioteca real: usa otra base en este dispositivo y la carpeta «{DRIVE_FOLDER_NAME}» en Drive.
+      {" "}Datos usados con Drive en esta sesión: subidos {kb(st.up)}, bajados {kb(st.down)} ({st.calls} consultas).
+      {pendingSync ? " Hay cambios sin subir." : ""}
+      {SyncTrace.last && <div style={{marginTop:3, opacity:.95}}>
+        Última sincronización ({SyncTrace.last.kind}, {new Date(SyncTrace.last.at).toLocaleTimeString()}): <b>{SyncTrace.last.total.toFixed(1)} s</b>{SyncTrace.last.ok ? "" : " con error"} — {SyncTrace.last.steps.join(" · ")}
+      </div>}
+    </div>
+  );
+}
+
 function App() {
   const [books, setBooks] = useState([]);
   const [loaded, setLoaded] = useState(false);
@@ -2533,8 +2766,22 @@ function App() {
 
   const booksRef = useRef(books);
   useEffect(() => { booksRef.current = books; }, [books]);
+  // Cambia la lista y deja booksRef al día en el acto (la sincronización lee booksRef)
+  function updateBooks(fn) {
+    booksRef.current = fn(booksRef.current);
+    setBooks(prev => { const next = fn(prev); booksRef.current = next; return next; });
+  }
   const tombRef = useRef([]);
   const syncTimer = useRef(null);
+  const syncDue = useRef(0);               // cuándo está programada la próxima subida
+  const syncRun = useRef(null);            // sincronización en curso (solo una a la vez)
+  const syncAgain = useRef(false);         // hubo cambios durante la sincronización
+  const editSeq = useRef(0);               // cuenta los cambios locales
+  const syncState = useRef({ fileId: null, version: null, hash: null, covers: {}, dirty: false });
+  const [pendingSync, setPendingSync] = useState(false);   // hay cambios sin subir a Drive
+  const autoSyncRef = useRef(false);
+  useEffect(() => { autoSyncRef.current = autoSync; }, [autoSync]);
+  const cfiPending = useRef(null);         // libro cuya página aún no se guardó en el dispositivo
 
   const toast = useCallback((msg, kind = "ok") => {
     const id = uid();
@@ -2554,12 +2801,16 @@ function App() {
       try {
         // Captura el token de Dropbox si venimos de su redirección (antes de cualquier otra cosa)
         const dbxBack = Dropbox.captureFromHash();
-        const [bks, cid, defStore, auto, tomb, last, dbxKey, savedAiKey, tgW, tgT, tgC] = await Promise.all([
+        const [bks, cid, defStore, auto, tomb, last, dbxKey, savedAiKey, tgW, tgT, tgC, syncSt, savedTok] = await Promise.all([
           DB.getAllBooks(), DB.getSetting("driveClientId"), DB.getSetting("defaultStorage"),
           DB.getSetting("autoSync"), DB.getSetting("tombstones"), DB.getSetting("lastSync"),
           DB.getSetting("dropboxAppKey"), DB.getSetting("aiKey"),
           DB.getSetting("tgWorker"), DB.getSetting("tgToken"), DB.getSetting("tgChat"),
+          DB.getSetting("driveSync"), DB.getSetting("driveToken"),
         ]);
+        if (syncSt) { syncState.current = { ...syncState.current, ...syncSt, covers: syncSt.covers || {} }; setPendingSync(!!syncSt.dirty); }
+        // Permiso de Google guardado y aún vigente: se usa sin abrir la ventana de Google
+        if (savedTok && savedTok.value && savedTok.exp > Date.now() + 60000) Drive.setToken(savedTok.value, savedTok.exp);
         setBooks(bks || []);
         booksRef.current = bks || [];
         tombRef.current = tomb || [];
@@ -2579,7 +2830,7 @@ function App() {
           Drive.init(useCid);
           if (useCid !== cid) DB.setSetting("driveClientId", useCid); // corrige un ID viejo/roto guardado en este dispositivo
         }
-        if (auto) { setAutoSyncState(true); if (useCid) tryAutoSync(useCid); }
+        if (auto) { setAutoSyncState(true); autoSyncRef.current = true; if (useCid) tryAutoSync(useCid); }
       } catch (e) {
         toast("No se pudo abrir la base de datos local", "err");
       } finally { setLoaded(true); }
@@ -2591,91 +2842,230 @@ function App() {
     for (let i = 0; i < 25 && !Drive.ready(); i++) await new Promise(r => setTimeout(r, 200));
     if (!Drive.ready()) return;
     if (!Drive.isConfigured()) Drive.init(cid);
+    // Si el permiso guardado caducó, Google intenta renovarlo en silencio. Si no puede (sin un toque
+    // tuyo a veces no abre su ventana), la espera se corta sola y basta tocar la nube.
     try { await syncFromDrive({ silent: true }); } catch (e) { /* si no hay sesión activa, se conecta manualmente */ }
   }
 
   // ---- Sincronización con Google Drive ----
-  function buildPayload(books, tomb) {
-    return { app: "BibliotecaLeidos", version: 2, updatedAt: new Date().toISOString(), books, deleted: tomb || [] };
-  }
-
-  // Fusiona local y remoto por id (gana la versión más reciente) y aplica borrados (tombstones)
-  function mergeData(localBooks, localTomb, remote) {
-    const remoteBooks = (remote && remote.books) || [];
-    const remoteTomb = (remote && remote.deleted) || [];
-    const tombMap = new Map();
-    [...(localTomb || []), ...remoteTomb].forEach(t => {
-      const p = tombMap.get(t.id);
-      if (!p || (t.at || 0) > (p.at || 0)) tombMap.set(t.id, t);
-    });
-    const bookMap = new Map();
-    const consider = (b) => {
-      if (!b || !b.id) return;
-      const p = bookMap.get(b.id);
-      const bt = b.dateModified || b.dateAdded || 0;
-      const pt = p ? (p.dateModified || p.dateAdded || 0) : -1;
-      if (!p || bt >= pt) bookMap.set(b.id, b);
-    };
-    (localBooks || []).forEach(consider);
-    remoteBooks.forEach(consider);
-    for (const [id, t] of Array.from(tombMap.entries())) {
-      const b = bookMap.get(id);
-      if (!b) continue;
-      const bt = b.dateModified || b.dateAdded || 0;
-      if ((t.at || 0) >= bt) bookMap.delete(id);   // el borrado es más nuevo → se elimina
-      else tombMap.delete(id);                      // el libro se re-editó después → revive
-    }
-    return { books: Array.from(bookMap.values()), tomb: Array.from(tombMap.values()) };
+  async function saveSyncState(patch) {
+    syncState.current = { ...syncState.current, ...patch };
+    if ("dirty" in patch) setPendingSync(!!syncState.current.dirty);
+    try { await DB.setSetting("driveSync", syncState.current); } catch (e) {}
   }
 
   async function persistMerged(localBooks, mergedBooks) {
+    const localMap = new Map((localBooks || []).map(b => [b.id, b]));
     const mergedIds = new Set(mergedBooks.map(b => b.id));
-    for (const b of mergedBooks) await DB.putBook(b);
+    for (const b of mergedBooks) if (localMap.get(b.id) !== b) await DB.putBook(b);   // solo lo que cambió
     for (const b of (localBooks || [])) if (!mergedIds.has(b.id)) await DB.deleteBook(b.id);
   }
 
-  async function syncFromDrive(opts) {
-    opts = opts || {};
-    if (!Drive.ready()) { if (!opts.silent) toast("Google Drive solo funciona en la app publicada", "err"); return; }
-    setSyncing(true);
-    try {
-      if (!Drive.isConfigured()) Drive.init(clientId);
-      await Drive.getToken();
-      setDriveConnected(true);
-      const remote = await Drive.loadLibrary();
-      const local = booksRef.current;
-      const merged = mergeData(local, tombRef.current, remote);
-      await persistMerged(local, merged.books);
-      tombRef.current = merged.tomb;
-      await DB.setSetting("tombstones", merged.tomb);
-      setBooks(merged.books);
-      booksRef.current = merged.books;
-      await Drive.saveLibrary(buildPayload(merged.books, merged.tomb));
-      const now = Date.now(); setLastSync(now); await DB.setSetting("lastSync", now);
-      if (!opts.silent) toast("Biblioteca sincronizada con Drive", "ok");
-    } catch (e) {
-      if (!opts.silent) toast(e.message || "No se pudo sincronizar", "err");
-    } finally { setSyncing(false); }
+  // Aplica en pantalla el resultado combinado sin perder libros agregados mientras tanto
+  function applyMerged(snapshot, merged, tomb) {
+    const snapIds = new Set(snapshot.map(b => b.id));
+    const tombIds = new Set(tomb.map(t => t.id));
+    updateBooks(prev => [...prev.filter(b => !snapIds.has(b.id) && !tombIds.has(b.id)), ...merged]);
   }
 
-  // Empuje automático (con retardo) tras cada cambio
-  function scheduleSync() {
-    if (!autoSync || !driveConnected) return;
-    if (syncTimer.current) clearTimeout(syncTimer.current);
-    syncTimer.current = setTimeout(async () => {
+  // Un ciclo completo: mira si Drive cambió (consulta pequeña), baja y combina solo si cambió,
+  // baja las portadas que falten, sube solo las portadas nuevas y el JSON solo si hay diferencias.
+  async function syncCore(opts) {
+    const st = syncState.current;
+    const seq = editSeq.current;
+    const meta = await Drive.libraryMeta();
+    SyncTrace.mark("revisar Drive");
+    let remote = null, fetched = false;
+    if (meta && (opts.full || meta.id !== st.fileId || String(meta.version) !== String(st.version))) {
+      remote = await Drive.loadLibrary();
+      SyncTrace.mark("bajar lista");
+      fetched = true;
+    }
+    if (fetched) {
+      let snap, m;
+      for (let i = 0; i < 3; i++) {           // si editaste algo mientras combinaba, se combina de nuevo
+        const s0 = editSeq.current;
+        snap = booksRef.current;
+        m = await SyncKit.merge(snap, tombRef.current, remote);
+        if (editSeq.current === s0) break;
+      }
+      await persistMerged(snap, m.books);
+      SyncTrace.mark("combinar");
+      tombRef.current = m.tomb;
+      await DB.setSetting("tombstones", m.tomb);
+      applyMerged(snap, m.books, m.tomb);
+    }
+
+    // Portadas que llegaron de otro dispositivo y aquí aún no están
+    let covers = { ...(st.covers || {}) };
+    let listed = null;
+    const listAll = async () => {
+      if (!listed) {
+        listed = await Drive.listCovers();
+        covers = {};
+        for (const k of Object.keys(listed)) covers[k] = listed[k].id;
+      }
+    };
+    const pend = booksRef.current.filter(b => !b.cover && b.coverKey);
+    if (opts.full || pend.some(b => !covers[b.coverKey])) await listAll();
+    await SyncKit.pool(pend, 8, async (b) => {
+      const fid = covers[b.coverKey];
+      if (!fid) return;
       try {
-        setSyncing(true);
-        await Drive.getToken();
-        await Drive.saveLibrary(buildPayload(booksRef.current, tombRef.current));
-        const now = Date.now(); setLastSync(now); await DB.setSetting("lastSync", now);
-      } catch (e) { /* callado: reintenta en el próximo cambio o al reabrir */ }
-      finally { setSyncing(false); }
-    }, 1500);
+        const blob = await Drive.downloadCover(fid);
+        const url = await SyncKit.blobToDataUrl(blob);
+        const cur = booksRef.current.find(x => x.id === b.id);
+        if (!cur || cur.cover || cur.coverKey !== b.coverKey) return;
+        const rec = { ...cur, cover: url }; delete rec.coverKey;
+        await DB.putBook(rec);
+        updateBooks(prev => prev.map(x => x.id === rec.id ? rec : x));
+      } catch (e) { /* se reintenta en la próxima sincronización */ }
+    });
+
+    // Subida: solo si lo de aquí es distinto de lo que ya está en Drive
+    if (pend.length) SyncTrace.mark("bajar " + pend.length + " portadas");
+    const sl = await SyncKit.slim(booksRef.current, tombRef.current);
+    SyncTrace.mark("preparar");
+    let need;
+    if (!meta) need = true;
+    else if (fetched) need = !(remote && remote.version === 3) || sl.hash !== (await SyncKit.slim((remote && remote.books) || [], (remote && remote.deleted) || [])).hash;
+    else need = sl.hash !== st.hash;
+
+    let fileId = meta ? meta.id : null, version = meta ? meta.version : null;
+    if (need) {
+      const missing = Array.from(sl.covers.keys()).filter(k => !covers[k]);
+      if (missing.length && !listed) { await listAll(); }
+      const toUp = Array.from(sl.covers.keys()).filter(k => !covers[k]);
+      let done = 0;
+      await SyncKit.pool(toUp, 8, async (k) => {
+        covers[k] = await Drive.uploadCover(k, SyncKit.dataUrlToBlob(sl.covers.get(k)));
+        if (++done % 6 === 0 || done === toUp.length) await saveSyncState({ covers });  // guarda el avance por si se corta
+      });
+      if (toUp.length) SyncTrace.mark("subir " + toUp.length + " portadas");
+      const res = await Drive.saveLibrary({ app: "BibliotecaLeidos", version: 3, updatedAt: new Date().toISOString(), books: sl.books, deleted: sl.deleted });
+      fileId = res.id; version = res.version;
+    }
+
+    // Limpieza: portadas que ya nadie usa desde hace más de 30 días
+    if (need) SyncTrace.mark("subir lista");
+    if (opts.full && listed) {
+      const used = new Set([...sl.covers.keys(), ...sl.books.map(b => b.coverKey).filter(Boolean)]);
+      const old = Date.now() - 30 * 86400000;
+      for (const k of Object.keys(listed)) {
+        const c = listed[k];
+        if (used.has(k) || !(Date.parse(c.createdTime || "") < old)) continue;
+        await Drive.remove(c.id);
+        delete covers[k];
+      }
+    }
+
+    const clean = editSeq.current === seq;
+    await saveSyncState({ fileId, version, hash: sl.hash, covers, ...(clean ? { dirty: false } : {}) });
+    const now = Date.now(); setLastSync(now); await DB.setSetting("lastSync", now);
+    if (!clean) syncAgain.current = true;
   }
+
+  // opts.full: baja siempre el JSON y revisa las portadas (botón de la nube, al conectar).
+  // opts.background: sin ventana de Google; si el permiso venció, los cambios quedan pendientes.
+  function syncFromDrive(opts) {
+    opts = opts || {};
+    if (!Drive.ready()) { if (!opts.silent) toast("Google Drive solo funciona en la app publicada", "err"); return Promise.resolve(false); }
+    if (!Drive.isConfigured()) Drive.init(clientId);
+    if (opts.background && !Drive.hasToken()) return Promise.resolve(false);
+    if (syncRun.current) {
+      syncAgain.current = true;
+      // Si la sincronización en curso sigue esperando el permiso de Google y tocaste la nube,
+      // se vuelve a pedir con tu toque (así Google sí puede abrir su ventana).
+      if (!opts.silent && Drive.waitingToken()) Drive.retryToken().catch(() => {});
+      return syncRun.current;
+    }
+    const tokenP = Drive.getToken();   // primero, para que la ventana de Google abra con tu toque
+    const run = (async () => {
+      if (!opts.peek) setSyncing(true);   // una mirada rápida a Drive no muestra el indicador
+      try {
+        SyncTrace.start(opts.peek ? "mirada" : opts.full ? "completa" : "cambios");
+        await tokenP;
+        SyncTrace.mark("permiso de Google");
+        setDriveConnected(true);
+        await syncCore(opts);
+        SyncTrace.end(true);
+        if (!opts.silent) toast("Biblioteca sincronizada con Drive", "ok");
+        return true;
+      } catch (e) {
+        SyncTrace.mark("error: " + ((e && e.message) || "desconocido").slice(0, 60)); SyncTrace.end(false);
+        if (!opts.silent) toast(e.message || "No se pudo sincronizar", "err");
+        return false;
+      } finally {
+        setSyncing(false);
+        syncRun.current = null;
+        if (syncAgain.current) { syncAgain.current = false; scheduleSync("edit", true); }
+      }
+    })();
+    syncRun.current = run;
+    tokenP.catch(() => {});
+    return run;
+  }
+
+  // Marca que hubo un cambio y programa la subida. No sube en cada página que pasas:
+  // los cambios se juntan (2 s tras editar un libro; hasta 2 min mientras lees) y se suben
+  // de inmediato al cerrar el lector o salir de la app.
+  function scheduleSync(kind, already) {
+    if (!already) {
+      editSeq.current++;
+      if (!syncState.current.dirty) saveSyncState({ dirty: true });
+    }
+    if (!autoSyncRef.current) return;
+    const wait = kind === "reading" ? 120000 : 2000;
+    const due = Date.now() + wait;
+    if (syncTimer.current && syncDue.current <= due) return;   // ya hay una subida antes
+    if (syncTimer.current) clearTimeout(syncTimer.current);
+    syncDue.current = due;
+    syncTimer.current = setTimeout(() => {
+      syncTimer.current = null; syncDue.current = 0;
+      syncFromDrive({ silent: true, background: true });
+    }, wait);
+  }
+
+  // Sube ya lo pendiente (al cerrar el lector, salir de la app o volver la señal)
+  function flushSync() {
+    flushCfi();
+    if (!autoSyncRef.current || !syncState.current.dirty) return;
+    if (syncTimer.current) { clearTimeout(syncTimer.current); syncTimer.current = null; syncDue.current = 0; }
+    syncFromDrive({ silent: true, background: true });
+  }
+  const flushRef = useRef(null);
+  flushRef.current = flushSync;
+  // Mirada rápida: solo con sincronización automática, permiso vigente y sin otra sincronización en curso
+  const lastPeek = useRef(0);
+  const peekRef = useRef(null);
+  peekRef.current = () => {
+    if (!autoSyncRef.current || syncRun.current || syncTimer.current) return;
+    if (Date.now() - lastPeek.current < 20000) return;
+    lastPeek.current = Date.now();
+    syncFromDrive({ silent: true, background: true, peek: true });
+  };
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === "hidden") flushRef.current();
+      else peekRef.current();                 // al volver a la app, mira si otro equipo cambió algo
+    };
+    const onAny = () => flushRef.current();
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", onAny);
+    window.addEventListener("online", onAny);
+    // Con la app abierta, cada minuto una consulta pequeña a Drive trae lo que cambiaste en otro equipo
+    const tick = setInterval(() => { if (document.visibilityState === "visible") peekRef.current(); }, 60000);
+    return () => {
+      clearInterval(tick);
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", onAny);
+      window.removeEventListener("online", onAny);
+    };
+  }, []);
 
   async function setAutoSync(v) {
-    setAutoSyncState(v); await DB.setSetting("autoSync", v);
-    if (v) await syncFromDrive({ silent: false });
+    setAutoSyncState(v); autoSyncRef.current = v; await DB.setSetting("autoSync", v);
+    if (v) await syncFromDrive({ silent: false, full: true });
     else toast("Sincronización automática desactivada");
   }
 
@@ -2739,19 +3129,16 @@ function App() {
       await Drive.ensureFolder();
       setDriveConnected(true);
       toast("Conectado a Google Drive", "ok");
-      if (autoSync) await syncFromDrive({ silent: false });
+      if (autoSync) await syncFromDrive({ silent: false, full: true });
     } catch (e) { toast(e.message || "No se pudo conectar a Drive", "err"); }
   }
   function disconnectDrive() { Drive.clearToken(); setDriveConnected(false); if (defaultStorage === "drive") setDefaultStorage("local"); toast("Sesión de Drive cerrada"); }
 
   function upsertBook(rec) {
-    setBooks(prev => {
+    updateBooks(prev => {
       const i = prev.findIndex(x => x.id === rec.id);
-      let next;
-      if (i >= 0) { next = [...prev]; next[i] = rec; }
-      else next = [rec, ...prev];
-      booksRef.current = next;
-      return next;
+      if (i < 0) return [rec, ...prev];
+      const next = [...prev]; next[i] = rec; return next;
     });
     setShowForm(false); setEditing(null);
     if (detail && detail.id === rec.id) setDetail(rec);
@@ -2759,24 +3146,31 @@ function App() {
   }
 
   // Guarda el punto de lectura (CFI) sin marcar el libro como modificado, con retardo
+  // La hora de la página (readerCfiAt) permite combinar la posición entre dispositivos.
   function saveReaderCfi(id, cfi) {
-    setBooks(prev => { const next = prev.map(b => b.id === id ? { ...b, readerCfi: cfi } : b); booksRef.current = next; return next; });
+    const at = Date.now();
+    updateBooks(list => list.map(b => b.id === id ? { ...b, readerCfi: cfi, readerCfiAt: at } : b));
     if (cfiTimer.current) clearTimeout(cfiTimer.current);
-    cfiTimer.current = setTimeout(async () => {
-      const bk = booksRef.current.find(b => b.id === id);
-      if (bk) { try { await DB.putBook(bk); } catch (e) {} scheduleSync(); }
-    }, 1800);
+    cfiPending.current = id;
+    cfiTimer.current = setTimeout(flushCfi, 800);
+    scheduleSync("reading");
+  }
+  function flushCfi() {
+    if (cfiTimer.current) { clearTimeout(cfiTimer.current); cfiTimer.current = null; }
+    const id = cfiPending.current; cfiPending.current = null;
+    if (!id) return;
+    const bk = booksRef.current.find(b => b.id === id);
+    if (bk) DB.putBook(bk).catch(() => {});
   }
 
   // Persiste un libro (progreso, estado, etc.) a IndexedDB, estado y sincronización
   async function persistBook(rec) {
     try {
       await DB.putBook(rec);
-      setBooks(prev => {
+      updateBooks(prev => {
         const i = prev.findIndex(x => x.id === rec.id);
-        let next;
-        if (i >= 0) { next = [...prev]; next[i] = rec; } else next = [rec, ...prev];
-        booksRef.current = next; return next;
+        if (i < 0) return [rec, ...prev];
+        const next = [...prev]; next[i] = rec; return next;
       });
       if (detail && detail.id === rec.id) setDetail(rec);
       scheduleSync();
@@ -2832,7 +3226,7 @@ function App() {
       await DB.deleteBook(book.id);
       tombRef.current = [...tombRef.current.filter(t => t.id !== book.id), { id: book.id, at: Date.now() }];
       await DB.setSetting("tombstones", tombRef.current);
-      setBooks(prev => { const next = prev.filter(x => x.id !== book.id); booksRef.current = next; return next; });
+      updateBooks(prev => prev.filter(x => x.id !== book.id));
       setConfirmDel(null); setDetail(null);
       toast("Libro eliminado");
       scheduleSync();
@@ -2876,7 +3270,7 @@ function App() {
       const tombIds = new Set(tombRef.current.map(t => t.id));
       const revived = new Set();
       const toAdd = [];
-      const stamp = (x) => (x && (x.dateModified || x.dateAdded)) || 0;
+      const stamp = (x) => { const v = (x && (x.dateModified || x.dateAdded)) || 0; return typeof v === "string" ? (Date.parse(v) || 0) : v; };
       for (const raw of list) {
         if (!raw || !raw.id) continue;
         const cur = current.get(raw.id);
@@ -2907,12 +3301,10 @@ function App() {
         await DB.setSetting("tombstones", tombRef.current);
       }
       // Fusiona en el estado (reemplaza por id)
-      setBooks(prev => {
+      updateBooks(prev => {
         const map = new Map(prev.map(b => [b.id, b]));
         toAdd.forEach(r => map.set(r.id, r));
-        const next = Array.from(map.values());
-        booksRef.current = next;
-        return next;
+        return Array.from(map.values());
       });
       if (toAdd.length) scheduleSync();
       const pl = (n, uno, varios) => n + " " + (n === 1 ? uno : varios);
@@ -2985,6 +3377,7 @@ function App() {
 
   return (
     <>
+      {TEST_BUILD && <TestBanner pendingSync={pendingSync} />}
       <header className="topbar">
         <div className="brand">
           <div className="brand-mark"><Ic.books s={22} /></div>
@@ -2996,8 +3389,11 @@ function App() {
         <div className="topbar-spacer" />
         <button className="icon-btn" onClick={() => setShowStats(true)} aria-label="Estadísticas de lectura" title="Estadísticas de lectura"><Ic.chart /></button>
         {autoSync && (
-          <button className="icon-btn" onClick={() => syncFromDrive({ silent: false })} aria-label="Sincronizar" title={lastSync ? "Sincronizar ahora" : "Sincronizar"} disabled={syncing}>
+          <button className="icon-btn" onClick={() => syncFromDrive({ silent: false })}
+            aria-label={pendingSync ? "Sincronizar: hay cambios sin subir" : "Sincronizar"}
+            title={pendingSync ? "Hay cambios sin subir a Drive: toca para sincronizar" : "Sincronizar ahora"} disabled={syncing}>
             {syncing ? <Ic.loader /> : <Ic.cloud />}
+            {pendingSync && !syncing && <span className="sync-dot" />}
           </button>
         )}
         <button className="icon-btn" onClick={() => setShowSettings(true)} aria-label="Ajustes" title="Ajustes"><Ic.settings /></button>
@@ -3139,7 +3535,7 @@ function App() {
       {reader && (
         <EpubReader
           book={reader}
-          onClose={() => setReader(null)}
+          onClose={() => { setReader(null); flushSync(); }}
           onSaveCfi={saveReaderCfi}
           toast={toast}
         />
@@ -3168,7 +3564,7 @@ function App() {
           onExport={exportJSON} onImport={importJSON}
           exporting={exporting} importing={importing}
           autoSync={autoSync} setAutoSync={setAutoSync}
-          syncing={syncing} lastSync={lastSync}
+          syncing={syncing} lastSync={lastSync} pendingSync={pendingSync}
           syncNow={() => syncFromDrive({ silent: false })}
           onClose={() => setShowSettings(false)}
         />

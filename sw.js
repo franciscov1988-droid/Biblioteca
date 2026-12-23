@@ -7,7 +7,7 @@
    Sube el número de versión (CACHE) cuando cambies la app para que
    los celulares reciban la actualización.
    ============================================================ */
-const CACHE = "biblioteca-v1";
+const CACHE = "biblioteca-v2";
 
 // Recursos que se guardan al instalar (el "esqueleto" de la app).
 const PRECACHE = [
