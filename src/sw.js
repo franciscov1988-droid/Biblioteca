@@ -3,23 +3,19 @@
    Permite que la app funcione sin conexión (PWA).
    - La app (HTML) usa "red primero": si hay internet, trae lo último;
      si no, usa la copia guardada.
-   - Las librerías y recursos pesados usan "caché primero".
-   Sube el número de versión (CACHE) cuando cambies la app para que
-   los celulares reciban la actualización.
+   - El código compilado y las librerías usan "caché primero".
+   La versión (CACHE) y la lista de archivos las escribe Vite al compilar
+   (ver vite.config.js): cada publicación nueva cambia este archivo y los
+   celulares reciben la actualización solos.
    ============================================================ */
-const CACHE = "biblioteca-v2";
+const PREFIX = "biblioteca-";
+const CACHE = PREFIX + "__VERSION__";
 
 // Recursos que se guardan al instalar (el "esqueleto" de la app).
 const PRECACHE = [
   "./",
   "./index.html",
-  "./manifest.webmanifest",
-  "./icon-192.png",
-  "./icon-512.png",
-  "./apple-touch-icon.png",
-  "https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js",
+  "__ASSETS__",
 ];
 
 // Orígenes cuyos recursos sí guardamos en caché al vuelo (librerías y fuentes).
@@ -34,7 +30,7 @@ self.addEventListener("install", (e) => {
   e.waitUntil(
     caches.open(CACHE).then((c) =>
       // addAll falla si UN recurso falla; por eso los agregamos tolerando errores.
-      Promise.allSettled(PRECACHE.map((u) => c.add(u)))
+      Promise.allSettled(PRECACHE.map((u) => c.add(new Request(u, { cache: "reload" }))))
     )
   );
 });
@@ -42,7 +38,10 @@ self.addEventListener("install", (e) => {
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+      // Solo borra cachés viejos de esta app ("biblioteca-v1", "biblioteca-v2"...).
+      // Las otras apps publicadas en franciscov1988-droid.github.io comparten este
+      // almacenamiento, así que sus cachés no se tocan.
+      Promise.all(keys.filter((k) => k.startsWith(PREFIX) && k !== CACHE).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
@@ -58,6 +57,9 @@ self.addEventListener("fetch", (e) => {
 
   const url = new URL(req.url);
   const sameOrigin = url.origin === self.location.origin;
+  // Solo los archivos de esta app (no los de otras apps del mismo sitio).
+  const scope = new URL(self.registration.scope);
+  if (sameOrigin && !url.pathname.startsWith(scope.pathname)) return;
   const isNav = req.mode === "navigate" ||
                 (sameOrigin && (url.pathname.endsWith("/") || url.pathname.endsWith(".html")));
 
@@ -65,17 +67,20 @@ self.addEventListener("fetch", (e) => {
   if (isNav) {
     e.respondWith(
       fetch(req).then((resp) => {
-        const copy = resp.clone();
-        caches.open(CACHE).then((c) => c.put("./index.html", copy)).catch(() => {});
+        if (resp && resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE).then((c) => c.put("./index.html", copy)).catch(() => {});
+        }
         return resp;
       }).catch(() =>
-        caches.match(req).then((r) => r || caches.match("./index.html") || caches.match("./"))
+        caches.match(req).then((r) => r || caches.match("./index.html").then((r2) => r2 || caches.match("./")))
       )
     );
     return;
   }
 
-  // 2) Librerías/fuentes/recursos propios: CACHÉ PRIMERO, y si no, red (y se guarda).
+  // 2) Código compilado (con huella en el nombre), librerías, fuentes y recursos propios:
+  //    CACHÉ PRIMERO, y si no, red (y se guarda).
   const cacheable = sameOrigin || RUNTIME_HOSTS.includes(url.hostname);
   if (cacheable) {
     e.respondWith(
